@@ -266,46 +266,76 @@ from datetime import datetime
 interview_bp = Blueprint('interview', __name__)
 
 @interview_bp.route('/initialize', methods=['POST'])
+@interview_bp.route('/initialize', methods=['POST'])
 def initialize_interview():
     data = request.form
     domain = data.get('domain').strip()
-    interview_type = data.get('type').strip()
-    resume = request.files.get('resume')
+    round_name = data.get('type').strip()  # Renamed for clarity, but can use interview_type
     
-    if not domain or not interview_type or not resume:
+    resume = request.files.get('resume')
+
+    if not domain or not round_name or not resume:
         return jsonify({"error": "Missing required fields"}), 400
 
     if not resume.filename.endswith('.pdf'):
         return jsonify({"error": "Invalid file format, only PDFs are allowed"}), 400
-    
+
     resume_text = extract_text_from_pdf(resume)
 
-    response = supabase_client.table("domains").select("id").eq("name", domain).execute()
-    if not response.data:
-        return jsonify({"error": f"No domain found for {domain}"}), 404
-    domain_id = response.data[0]["id"]
+    # --- ADD THE MAPPING DICTIONARIES HERE ---
+    round_map = {
+        "SDE": {
+            "TECHNICAL_1": {"round_id": 1, "rule_type": "CODING_PROMPT"},
+            "TECHNICAL_2": {"round_id": 2, "rule_type": "CONCEPT_PROMPT"},
+            "HR":          {"round_id": 3, "rule_type": "HR_PROMPT"},
+        },
+        "FSD": {
+            "TECHNICAL":   {"round_id": 4, "rule_type": "CODING_PROMPT"},
+            "HR":          {"round_id": 5, "rule_type": "HR_PROMPT"},
+        },
+        "DS": {
+            "TECHNICAL":   {"round_id": 6, "rule_type": "CODING_PROMPT"},
+            "HR":          {"round_id": 7, "rule_type": "HR_PROMPT"},
+        }
+    }
+    domain_map = {
+        "SDE": 1,
+        "FSD": 2,
+        "DS": 3,
+    }
 
-    response = supabase_client.table("rounds").select("id").eq("name", interview_type).execute()
-    if not response.data:
-        return jsonify({"error": f"No round found for {interview_type}"}), 404
-    round_id = response.data[0]["id"]
-    
-    response = supabase_client.table("interview_rules").select("rule_content").eq("domain_id", domain_id).eq("round_id", round_id).execute()
+    # --- USE THE MAPPING ---
+    if domain not in domain_map or round_name not in round_map[domain]:
+        return jsonify({"error": f"No round mapping for domain {domain} and round {round_name}"}), 404
+
+    domain_id = domain_map[domain]
+    round_id = round_map[domain][round_name]["round_id"]
+    rule_type = round_map[domain][round_name]["rule_type"]
+
+    # --- NOW QUERY ---    
+    # This fetches by domain_id, round_id, rule_type directly
+    response = supabase_client.table("interview_rules") \
+        .select("rule_content") \
+        .eq("domain_id", domain_id) \
+        .eq("round_id", round_id) \
+        .eq("rule_type", rule_type) \
+        .execute()
     if not response.data:
         return jsonify({"error": "No rules found for the selected domain and type"}), 404
 
     interview_rules = response.data[0]
 
-    session_id = f"{domain}_{interview_type}_{resume.filename.split('.')[0]}"
+    session_id = f"{domain}_{round_name}_{resume.filename.split('.')[0]}"
 
-    if interview_type == "TECHNICAL_1":
+    # Problems retrieval
+    if domain == "SDE" and round_name == "TECHNICAL_1":
         problems = problems_SDE()
-    if domain == "DS" and interview_type == "TECHNICAL":
+    if domain == "DS" and round_name == "TECHNICAL":
         problems = problems_DS()
 
     session_data = {
         "domain": domain,
-        "type": interview_type,
+        "type": round_name,
         "resume": resume_text,
         "rules": interview_rules,
         "chat_history": [
@@ -314,7 +344,7 @@ def initialize_interview():
         "start_time": datetime.now().isoformat()
     }
     if 'problems' in locals() and problems:
-        session_data["problems"] = problems 
+        session_data["problems"] = problems
 
     session_data_str = json.dumps(session_data)
     redis_client.hset(session_id, "session_data", session_data_str)
