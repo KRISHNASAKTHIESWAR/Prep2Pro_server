@@ -1,0 +1,17 @@
+Flask
+PyPDF2
+Werkzeug
+Flask-Caching
+sentence_transformers
+language_tool_python
+google.generativeai
+scikit-learn
+python-dotenv
+supabase
+redis
+langchain_google_genai
+pandas
+langchain_core
+numpy
+faiss-cpu
+langchain_community
