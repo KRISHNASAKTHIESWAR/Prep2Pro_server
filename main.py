@@ -1,11 +1,24 @@
 import os
 from app import create_app
 from flask_cors import CORS
+from flask_socketio import SocketIO
+
 app = create_app()
-CORS(app)
+CORS(app, resources={r"/*": {"origins": "*"}})
+
+# Configure SocketIO with proper settings
+socketio = SocketIO(
+    app, 
+    cors_allowed_origins="*",
+    async_mode='eventlet',
+    logger=True,
+    engineio_logger=True,
+    ping_timeout=60,
+    ping_interval=25
+)
 
 if __name__ == '__main__':
-    # Fetch the port from the environment variable or default to 5000 for local development
     port = int(os.environ.get("PORT", 5000))
-    # Run the app on 0.0.0.0 and the specified port
-    app.run(host="0.0.0.0", port=port, debug=True)
+    print(f"Starting server on port {port} with WebSocket support...")
+    # Use eventlet for async WebSocket support
+    socketio.run(app, host="0.0.0.0", port=port, debug=True, allow_unsafe_werkzeug=True)

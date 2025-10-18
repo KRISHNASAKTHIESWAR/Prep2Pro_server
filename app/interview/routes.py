@@ -262,6 +262,8 @@ import json
 import pandas as pd
 import io
 from datetime import datetime
+from flask_socketio import emit
+from flask import current_app
 
 interview_bp = Blueprint('interview', __name__)
 
@@ -349,6 +351,9 @@ def initialize_interview():
     session_data_str = json.dumps(session_data)
     redis_client.hset(session_id, "session_data", session_data_str)
 
+    # Emit the initial interviewer message via WebSocket
+    socketio = current_app.extensions['socketio']
+    socketio.emit('interviewer_message', {'session_id': session_id, 'message': session_data["chat_history"][0]["content"]}, namespace='/')
     return jsonify({"session_id": session_id, "interviewer_response": session_data["chat_history"]}), 200
 
 
@@ -386,15 +391,6 @@ def next_question():
     resume_text = session_data["resume"]
     problems = session_data.get("problems")
 
-    # Fetch RAG best practices CSV
-    best_practice = []
-    try:
-        best_practices_file = supabase_client.storage.from_('ragfiles').download('answers_followup_questions.csv')
-        df = pd.read_csv(io.BytesIO(best_practices_file))
-        best_practice = df[['Answer', 'Follow-Up Question']].agg(' '.join, axis=1).tolist()[:5]  # just sample top 5
-    except Exception as e:
-        print('Error fetching RAG file:', e)
-
     # Configure Gemini
     load_dotenv()
     GEMINI_KEY = os.getenv('GEMINI_KEY')
@@ -402,35 +398,75 @@ def next_question():
         return jsonify({"error": "GEMINI_KEY not found in environment"}), 500
 
     genai.configure(api_key=GEMINI_KEY)
-    gemini_model = genai.GenerativeModel("gemini-1.5-flash")
+    gemini_model = genai.GenerativeModel("gemini-2.5-flash")
 
+    # Simplified prompt for faster generation
     prompt = f'''
-    You are a world-class interviewer with expertise in various technical domains. 
-    Frame ONE precise medium-level follow-up question based on this context:
+    You are an expert interviewer. Based on the user's last answer, ask ONE precise follow-up question.
 
-    Interview Structure and Rules: {interview_info}
-    Best Practices for Question Framing: {best_practice}
-    Chat History: {chat_history}
-    User's Last Answer: {user_answer}
-    Resume: {resume_text}
-    Elapsed Interview Time: {elapsed_time} minutes
+    Interview Rules: {interview_info}
+    Recent Chat: {chat_history[-4:]}  
+    User's Answer: {user_answer}
+    Resume: {resume_text[:500]}  
+    Time: {elapsed_time:.1f} min
 
     Instructions:
-    - Ask only ONE short, precise question.
-    - Maintain a formal tone.
-    - Avoid starting with "Given your...".
-    - If elapsed_time > 30 and rules allow ending, just respond "conclude".
+    - ONE short question only
+    - Formal tone
+    - If time > 30 min, respond "conclude"
     '''
     if problems:
-        prompt += f"\nInclude these problems in the session if relevant: {problems}"
+        prompt += f"\nProblems: {problems[:200]}"
 
     try:
-        response = gemini_model.generate_content(prompt)
+        # Use Gemini's STREAMING API for real-time generation
+        socketio = current_app.extensions['socketio']
+        full_question = ""
+        
+        # Stream the response as it's being generated
+        response = gemini_model.generate_content(prompt, stream=True)
+        
+        import time
+        chunk_count = 0
+        for chunk in response:
+            if chunk.text:
+                chunk_text = chunk.text
+                full_question += chunk_text
+                chunk_count += 1
+                print(f"[Chunk {chunk_count}] Streaming: '{chunk_text}'")  # Debug log
+                
+                # Emit each chunk as it arrives from Gemini
+                socketio.emit('interviewer_chunk', {
+                    'session_id': session_id, 
+                    'chunk': chunk_text
+                }, namespace='/')
+                
+                # Small delay to make streaming visible
+                time.sleep(0.05)
+        
+        question = full_question.strip()
+        print(f"[COMPLETE] Total chunks: {chunk_count}, Full question: {question}")  # Debug log
+        
+        # Fallback: If Gemini sent everything in 1 chunk, manually split for better UX
+        if chunk_count <= 2 and len(question) > 20:
+            print("[FALLBACK] Using manual word-by-word streaming for better UX")
+            # Clear the buffer on frontend first
+            socketio.emit('clear_buffer', {'session_id': session_id}, namespace='/')
+            time.sleep(0.1)
+            
+            # Stream word by word
+            words = question.split()
+            for i, word in enumerate(words):
+                word_chunk = word if i == 0 else ' ' + word
+                socketio.emit('interviewer_chunk', {
+                    'session_id': session_id, 
+                    'chunk': word_chunk
+                }, namespace='/')
+                time.sleep(0.08)  # Delay between words
+        
     except Exception as e:
         print(f"Error while generating follow-up: {e}")
         return jsonify({"error": "No follow-up available"}), 500
-
-    question = response.text.strip()
 
     if "conclude" in question.lower():
         conclusion_message = (

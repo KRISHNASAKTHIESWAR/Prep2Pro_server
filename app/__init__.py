@@ -15,4 +15,18 @@ def create_app():
     app.register_blueprint(test_bp,url_prefix='/testing')
     app.register_blueprint(interview_bp,url_prefix='/interview')
 
+    # Import and initialize SocketIO events here
+    from flask_socketio import SocketIO
+    socketio = SocketIO(app, cors_allowed_origins="*")
+
+    # Register a simple event for user messages
+    @socketio.on('user_message')
+    def handle_user_message(data):
+        # Broadcast user message to all clients
+        socketio.emit('user_message', data, broadcast=True)
+
+    # Attach socketio to app for access in blueprints
+    app.extensions = getattr(app, 'extensions', {})
+    app.extensions['socketio'] = socketio
+
     return app
