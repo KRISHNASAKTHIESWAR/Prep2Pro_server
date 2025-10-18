@@ -528,3 +528,30 @@ def generate_improvements():
 
     return jsonify({"improvements": improvements}), 200
 
+
+@interview_bp.route('/text-to-speech', methods=['POST'])
+def text_to_speech_endpoint():
+    """
+    Convert text to speech using Google Cloud TTS
+    Returns base64 encoded MP3 audio
+    """
+    try:
+        from .tts_utils import text_to_speech
+        
+        data = request.get_json()
+        text = data.get('text')
+        
+        if not text:
+            return jsonify({"error": "Missing text parameter"}), 400
+        
+        # Generate speech
+        audio_base64 = text_to_speech(text)
+        
+        return jsonify({
+            "audio": audio_base64,
+            "format": "mp3"
+        }), 200
+        
+    except Exception as e:
+        print(f"Error in TTS endpoint: {e}")
+        return jsonify({"error": str(e)}), 500

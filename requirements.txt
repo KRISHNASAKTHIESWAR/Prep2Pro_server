@@ -9,6 +9,7 @@ Flask-Caching
 sentence_transformers
 language_tool_python
 google.generativeai
+gTTS
 scikit-learn
 python-dotenv
 supabase
