@@ -1,10 +1,8 @@
 import PyPDF2 # type: ignore
 from sentence_transformers import SentenceTransformer # type: ignore
 import language_tool_python # type: ignore
-import google.generativeai as genai # type: ignore
 from sklearn.metrics.pairwise import cosine_similarity # type: ignore
-import os
-from dotenv import load_dotenv # type: ignore
+from app import llm
 
 # Function to extract text from a PDF file
 def extract_text_from_pdf(pdf_file):
@@ -71,15 +69,8 @@ def keyword_similarity(job_desc,resume_text):
 
     return similarity_score
 
-# Function to provide potential improvements from gemini api
-def improvement_suggestions_gemini(job_desc, resume_text):
-    # Load environment variables from the .env file
-    load_dotenv()
-
-    # Access the GEMINI_KEY from the environment variables
-    GEMINI_KEY = os.getenv('GEMINI_KEY')
-    genai.configure(api_key=GEMINI_KEY)
-    gemini_model = genai.GenerativeModel("gemini-1.5-flash")
+# Function to provide potential improvements from the user's AI provider
+def improvement_suggestions(job_desc, resume_text, config):
     prompt = f'''Please review the following resume text ({resume_text}) in reference to the job description ({job_desc}). The review
 should follow an interview-like feedback style, with everything based on the given resume text. Focus on the following key areas:
 
@@ -159,24 +150,13 @@ Conclusion: Finally, based on the review of the provided resume text and job des
 the resume and ensure it aligns well with the job description. Always base your suggestions and examples on the provided resume text,
  and provide clear and actionable feedback.'''
 
-    try:
-        # Using the correct method, likely 'generate_content' instead of 'Completion.create'
-        response = gemini_model.generate_content(prompt)
-        
-        # Extracting the generated suggestions
-        suggestions = response.text.strip() if hasattr(response, 'text') else "No suggestions available."
+    suggestions = llm.generate(config, prompt)
 
-        # Split the suggestions into sentences and return them as a list
-        suggestions_list = suggestions.split('. ')
-        suggestions_list = [sentence.strip() + '.' for sentence in suggestions_list if sentence]  # Ensuring proper punctuation
-        
-        return suggestions_list
-    except Exception as e:
-        print(f"Error occurred while fetching suggestions: {e}")
-        return ["No suggestions available."]
-    
+    # Split the suggestions into sentences and return them as a list
+    return [sentence.strip().rstrip('.') + '.' for sentence in suggestions.split('. ') if sentence.strip()]
+
 # Function to evaluate resumes based on extracted text    
-def evaluate_resume(resume_text, job_description):
+def evaluate_resume(resume_text, job_description, config):
     # Calculate cosine similarity
     keyword_score = keyword_similarity(job_description,resume_text)
 
@@ -189,7 +169,7 @@ def evaluate_resume(resume_text, job_description):
     total_ats_score = str((keyword_score * 50) + grammar_score_percentage + layout_score)
 
 
-    suggestions = improvement_suggestions_gemini(job_description, resume_text)
+    suggestions = improvement_suggestions(job_description, resume_text, config)
     
     response = {
         "ats_score" : total_ats_score,

@@ -252,27 +252,43 @@
 # UPDATED WORKING CODE BELOW
 
 from flask import Blueprint, request, jsonify  # type: ignore
+from app import llm
+from app.extensions import socketio
 from app.supabase_client import supabase_client
-from .utils import extract_text_from_pdf, problems_DS, problems_SDE
-import google.generativeai as genai  # type: ignore
-import os
-from dotenv import load_dotenv  # type: ignore
+from .utils import extract_text_from_pdf, format_problems, problems_DS, problems_SDE
 from app.redis_client import redis_client
 import json
-import pandas as pd
-import io
+import re
+import uuid
 from datetime import datetime
-from flask_socketio import emit
-from flask import current_app
 
 interview_bp = Blueprint('interview', __name__)
 
-@interview_bp.route('/initialize', methods=['POST'])
+SESSION_TTL_SECONDS = 6 * 60 * 60  # sessions hold resume text, so let them expire
+
+
+def session_key(session_id):
+    """Redis key for a session, or None if the ID is not one we issued."""
+    if not re.fullmatch(r'[0-9a-f]{32}', session_id or ''):
+        return None
+    return f'interview:{session_id}'
+
+
+def save_session(session_id, session_data):
+    redis_client.set(session_key(session_id), json.dumps(session_data), ex=SESSION_TTL_SECONDS)
+
+
+def load_session(session_id):
+    key = session_key(session_id)
+    stored = redis_client.get(key) if key else None
+    return json.loads(stored) if stored else None
+
+
 @interview_bp.route('/initialize', methods=['POST'])
 def initialize_interview():
     data = request.form
-    domain = data.get('domain').strip()
-    round_name = data.get('type').strip()  # Renamed for clarity, but can use interview_type
+    domain = data.get('domain', '').strip()
+    round_name = data.get('type', '').strip()  # Renamed for clarity, but can use interview_type
     
     resume = request.files.get('resume')
 
@@ -281,6 +297,8 @@ def initialize_interview():
 
     if not resume.filename.endswith('.pdf'):
         return jsonify({"error": "Invalid file format, only PDFs are allowed"}), 400
+
+    llm.config_from_request()  # stop early if no AI key is set up
 
     resume_text = extract_text_from_pdf(resume)
 
@@ -327,7 +345,7 @@ def initialize_interview():
 
     interview_rules = response.data[0]
 
-    session_id = f"{domain}_{round_name}_{resume.filename.split('.')[0]}"
+    session_id = uuid.uuid4().hex
 
     # Problems retrieval
     if domain == "SDE" and round_name == "TECHNICAL_1":
@@ -348,12 +366,8 @@ def initialize_interview():
     if 'problems' in locals() and problems:
         session_data["problems"] = problems
 
-    session_data_str = json.dumps(session_data)
-    redis_client.hset(session_id, "session_data", session_data_str)
+    save_session(session_id, session_data)
 
-    # Emit the initial interviewer message via WebSocket
-    socketio = current_app.extensions['socketio']
-    socketio.emit('interviewer_message', {'session_id': session_id, 'message': session_data["chat_history"][0]["content"]}, namespace='/')
     return jsonify({"session_id": session_id, "interviewer_response": session_data["chat_history"]}), 200
 
 
@@ -362,25 +376,17 @@ def next_question():
     data = request.form
     session_id = data.get('session_id')
     user_answer = data.get('user_answer')
+    # Questions stream only to the browser that asked, never to everyone.
+    socket_id = data.get('socket_id')
 
     if not session_id or not user_answer:
         return jsonify({"error": "Missing session ID or user answer"}), 400
 
-    redis_key_type = redis_client.type(session_id)
-    if redis_key_type != 'hash':
-        return jsonify({"error": "Invalid Redis key type. Expected hash."}), 400
+    config = llm.config_from_request()
 
-    session_data_str = redis_client.hget(session_id, 'session_data')
-    if session_data_str is None:
-        return jsonify({"error": "Invalid session ID or missing session data"}), 404
-
-    if isinstance(session_data_str, bytes):
-        session_data_str = session_data_str.decode('utf-8')
-
-    try:
-        session_data = json.loads(session_data_str)
-    except json.JSONDecodeError:
-        return jsonify({"error": "Error decoding session data"}), 500
+    session_data = load_session(session_id)
+    if session_data is None:
+        return jsonify({"error": "This interview has expired. Please start a new one."}), 404
 
     session_data["chat_history"].append({"role": "user", "content": user_answer})
     start_time = session_data.get('start_time')
@@ -390,15 +396,6 @@ def next_question():
     chat_history = session_data["chat_history"]
     resume_text = session_data["resume"]
     problems = session_data.get("problems")
-
-    # Configure Gemini
-    load_dotenv()
-    GEMINI_KEY = os.getenv('GEMINI_KEY')
-    if not GEMINI_KEY:
-        return jsonify({"error": "GEMINI_KEY not found in environment"}), 500
-
-    genai.configure(api_key=GEMINI_KEY)
-    gemini_model = genai.GenerativeModel("gemini-2.5-flash")
 
     # Simplified prompt for faster generation
     prompt = f'''
@@ -416,57 +413,21 @@ def next_question():
     - If time > 30 min, respond "conclude"
     '''
     if problems:
-        prompt += f"\nProblems: {problems[:200]}"
+        prompt += f"\nProblems: {format_problems(problems)}"
 
-    try:
-        # Use Gemini's STREAMING API for real-time generation
-        socketio = current_app.extensions['socketio']
-        full_question = ""
-        
-        # Stream the response as it's being generated
-        response = gemini_model.generate_content(prompt, stream=True)
-        
-        import time
-        chunk_count = 0
-        for chunk in response:
-            if chunk.text:
-                chunk_text = chunk.text
-                full_question += chunk_text
-                chunk_count += 1
-                print(f"[Chunk {chunk_count}] Streaming: '{chunk_text}'")  # Debug log
-                
-                # Emit each chunk as it arrives from Gemini
-                socketio.emit('interviewer_chunk', {
-                    'session_id': session_id, 
-                    'chunk': chunk_text
-                }, namespace='/')
-                
-                # Small delay to make streaming visible
-                time.sleep(0.05)
-        
-        question = full_question.strip()
-        print(f"[COMPLETE] Total chunks: {chunk_count}, Full question: {question}")  # Debug log
-        
-        # Fallback: If Gemini sent everything in 1 chunk, manually split for better UX
-        if chunk_count <= 2 and len(question) > 20:
-            print("[FALLBACK] Using manual word-by-word streaming for better UX")
-            # Clear the buffer on frontend first
-            socketio.emit('clear_buffer', {'session_id': session_id}, namespace='/')
-            time.sleep(0.1)
-            
-            # Stream word by word
-            words = question.split()
-            for i, word in enumerate(words):
-                word_chunk = word if i == 0 else ' ' + word
-                socketio.emit('interviewer_chunk', {
-                    'session_id': session_id, 
-                    'chunk': word_chunk
-                }, namespace='/')
-                time.sleep(0.08)  # Delay between words
-        
-    except Exception as e:
-        print(f"Error while generating follow-up: {e}")
-        return jsonify({"error": "No follow-up available"}), 500
+    def send(event, **payload):
+        if socket_id:
+            socketio.emit(event, {'session_id': session_id, **payload}, to=socket_id)
+            socketio.sleep(0)  # let the server flush it now
+
+    chunks = []
+    for chunk in llm.stream(config, prompt):
+        chunks.append(chunk)
+        send('interviewer_chunk', chunk=chunk)
+
+    question = "".join(chunks).strip()
+    if not question:
+        raise llm.LLMError("The AI provider returned an empty reply. Try another model.", 502)
 
     if "conclude" in question.lower():
         conclusion_message = (
@@ -478,8 +439,7 @@ def next_question():
         return jsonify({"message": conclusion_message, "status_code": 408, "session_id": session_id}), 408
 
     session_data["chat_history"].append({"role": "interviewer", "content": question})
-    session_data_str = json.dumps(session_data)
-    redis_client.hset(session_id, 'session_data', session_data_str)
+    save_session(session_id, session_data)
 
     return jsonify({"question": question}), 200
 
@@ -492,39 +452,21 @@ def generate_improvements():
     if not session_id:
         return jsonify({"error": "Missing session ID"}), 400
 
-    session_data_str = redis_client.hget(session_id, 'session_data')
-    if session_data_str is None:
-        return jsonify({"error": "Invalid session ID or missing session data"}), 404
+    config = llm.config_from_request()
 
-    if isinstance(session_data_str, bytes):
-        session_data_str = session_data_str.decode('utf-8')
-
-    try:
-        session_data = json.loads(session_data_str)
-    except json.JSONDecodeError:
-        return jsonify({"error": "Error decoding session data"}), 500
+    session_data = load_session(session_id)
+    if session_data is None:
+        return jsonify({"error": "This interview has expired. Please start a new one."}), 404
 
     chat_history = session_data["chat_history"]
-    load_dotenv()
-    GEMINI_KEY = os.getenv('GEMINI_KEY')
-    if not GEMINI_KEY:
-        return jsonify({"error": "GEMINI_KEY not found in environment"}), 500
-
-    genai.configure(api_key=GEMINI_KEY)
-    gemini_model = genai.GenerativeModel("gemini-1.5-flash")
 
     prompt = f'''
     You are an expert interviewer. Based on this chat history, provide detailed and constructive improvement suggestions for the user in bullet points:
     {chat_history}
     '''
-    try:
-        response = gemini_model.generate_content(prompt)
-        improvements = response.text
-    except Exception as e:
-        print(f"Error occurred while generating improvements: {e}")
-        return jsonify({"error": "Could not generate improvements"}), 500
+    improvements = llm.generate(config, prompt)
 
-    redis_client.delete(session_id)
+    redis_client.delete(session_key(session_id))
 
     return jsonify({"improvements": improvements}), 200
 

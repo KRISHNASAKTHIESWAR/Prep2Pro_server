@@ -1,6 +1,9 @@
 import os
+import secrets
+
 
 class Config:
-    SECRET_KEY = os.environ.get('SECRET_KEY', 'default_secret_key')
+    # Random per start unless set, so there is no publicly known default.
+    SECRET_KEY = os.environ.get('SECRET_KEY') or secrets.token_hex(32)
     UPLOAD_FOLDER = "./uploads"
-    MAX_CONTENT_LENGTH = 16 * 1024 * 1024 
+    MAX_CONTENT_LENGTH = 16 * 1024 * 1024

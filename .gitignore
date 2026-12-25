@@ -58,3 +58,7 @@ prep2pro-ai-coach/
 
 Arunkumar-Resume.pdf
 backend_prep2pro/gen-lang-client-*.json
+
+# Google Cloud credentials
+gcpserviceacckey.json
+gen-lang-client-*.json

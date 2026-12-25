@@ -1,3 +1,5 @@
+import html
+import re
 import PyPDF2 # type: ignore
 import random
 from app.supabase_client import supabase_client
@@ -36,10 +38,11 @@ def fetch_problem_details(title_slug):
     url = "https://leetcode.com/graphql/"
 
     # Send the POST request with the query
-    response = requests.post(
-        url,
-        json={'query': query}
-    )
+    try:
+        response = requests.post(url, json={'query': query}, timeout=10)
+    except requests.RequestException as e:
+        print(f"Problem lookup failed: {type(e).__name__}")
+        return None
 
     # Check if the request was successful
     if response.status_code == 200:
@@ -51,6 +54,20 @@ def fetch_problem_details(title_slug):
         print(f"Request failed with status code {response.status_code}")
         return None
        
+def format_problems(problems, max_chars=2000):
+    """Turn one LeetCode response (DS) or a list of them (SDE) into prompt text."""
+    if not isinstance(problems, list):
+        problems = [problems]
+
+    sections = []
+    for problem in problems:
+        question = ((problem or {}).get("data") or {}).get("question")
+        if not question:
+            continue  # lookup failed or the problem no longer exists
+        statement = html.unescape(re.sub(r"<[^>]+>", "", question.get("content") or ""))
+        sections.append(f"{question['title']} ({question['difficulty']})\n{statement.strip()[:max_chars]}")
+    return "\n\n".join(sections)
+
 def problems_SDE():#1-26 medium 27-40 easy 41-50 hard
     count = [[1,1,0],[1,0,1],[0,2,0],[0,1,1]]
     random_ind = random.randint(0, 3)
