@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import types
+from datetime import datetime, timedelta
 
 import httpx
 import openai
@@ -40,7 +41,8 @@ def app(monkeypatch):
 
 def start(session_id="a" * 32, **extra):
     routes.save_session(session_id, {
-        "rules": "", "resume": "", "chat_history": [], "start_time": "2099-01-01T00:00:00", **extra})
+        "rules": {"rule_content": "RULES"}, "resume": "", "chat_history": [],
+        "start_time": datetime.now().isoformat(), **extra})
     return session_id
 
 
@@ -107,3 +109,31 @@ def test_provider_errors_are_safe_to_show(status, body, expected):
     error = llm._friendly(openai.APIStatusError(f"echoes {KEY}", response=response, body=body))
     assert error.status == expected
     assert KEY not in error.message
+
+
+def answer(app, session_id):
+    return app.test_client().post("/interview/next_question", headers=HEADERS,
+                                  data={"session_id": session_id, "user_answer": "latest answer"})
+
+
+def test_the_word_conclude_does_not_end_the_interview(app, monkeypatch):
+    question = "What did you conclude from that test?"
+    monkeypatch.setattr(llm, "stream", lambda config, prompt: iter([question]))
+    response = answer(app, start())
+    assert (response.status_code, response.json) == (200, {"question": question})
+
+
+def test_interview_ends_on_time_and_keeps_the_last_answer(app):
+    started = datetime.now() - timedelta(minutes=routes.INTERVIEW_MINUTES)
+    sid = start(start_time=started.isoformat())
+    assert answer(app, sid).status_code == 408
+    assert routes.load_session(sid)["chat_history"][-1]["content"] == "latest answer"
+
+
+def test_interviewer_sees_everything(app, monkeypatch):
+    prompts = []
+    monkeypatch.setattr(llm, "stream", lambda config, prompt: prompts.append(prompt) or iter(["Next?"]))
+    history = [{"role": "user", "content": f"answer {i}"} for i in range(10)]
+    answer(app, start(resume="x" * 3000 + "RESUME-END", position="Data Lead", chat_history=history))
+    for expected in ["RULES", "RESUME-END", "Data Lead", "Candidate: answer 0", "Candidate: latest answer"]:
+        assert expected in prompts[0]

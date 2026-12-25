@@ -264,6 +264,7 @@ from datetime import datetime
 
 interview_bp = Blueprint('interview', __name__)
 
+INTERVIEW_MINUTES = 30
 SESSION_TTL_SECONDS = 6 * 60 * 60  # sessions hold resume text, so let them expire
 
 
@@ -278,6 +279,11 @@ def save_session(session_id, session_data):
     redis_client.set(session_key(session_id), json.dumps(session_data), ex=SESSION_TTL_SECONDS)
 
 
+def format_chat(chat_history):
+    return "\n".join(
+        f"{'Candidate' if turn['role'] == 'user' else 'Interviewer'}: {turn['content']}" for turn in chat_history)
+
+
 def load_session(session_id):
     key = session_key(session_id)
     stored = redis_client.get(key) if key else None
@@ -290,6 +296,7 @@ def initialize_interview():
     domain = data.get('domain', '').strip()
     round_name = data.get('type', '').strip()  # Renamed for clarity, but can use interview_type
     
+    position = data.get('position', '').strip()[:200]
     resume = request.files.get('resume')
 
     if not domain or not round_name or not resume:
@@ -356,6 +363,7 @@ def initialize_interview():
     session_data = {
         "domain": domain,
         "type": round_name,
+        "position": position,
         "resume": resume_text,
         "rules": interview_rules,
         "chat_history": [
@@ -392,28 +400,43 @@ def next_question():
     start_time = session_data.get('start_time')
     elapsed_time = (datetime.now() - datetime.fromisoformat(start_time)).total_seconds() / 60
 
-    interview_info = session_data["rules"]
-    chat_history = session_data["chat_history"]
-    resume_text = session_data["resume"]
+    # The clock ends the interview, not a word in the AI's reply.
+    if elapsed_time >= INTERVIEW_MINUTES:
+        save_session(session_id, session_data)  # keep the last answer for the feedback
+        conclusion_message = (
+            "Thank you so much for taking the time to talk with us today. "
+            "We really enjoyed learning more about your background and the skills you bring to the role. "
+            "We'll review everything and be in touch soon about the next steps. "
+            "If you have any questions in the meantime, feel free to reach out. Have a great day!"
+        )
+        return jsonify({"message": conclusion_message, "status_code": 408, "session_id": session_id}), 408
+
     problems = session_data.get("problems")
 
-    # Simplified prompt for faster generation
-    prompt = f'''
-    You are an expert interviewer. Based on the user's last answer, ask ONE precise follow-up question.
+    prompt = f'''You are an expert interviewer speaking directly to a candidate.
 
-    Interview Rules: {interview_info}
-    Recent Chat: {chat_history[-4:]}  
-    User's Answer: {user_answer}
-    Resume: {resume_text[:500]}  
-    Time: {elapsed_time:.1f} min
+Position: {session_data.get("position") or "not specified"}
 
-    Instructions:
-    - ONE short question only
-    - Formal tone
-    - If time > 30 min, respond "conclude"
-    '''
+Interview rules:
+{session_data["rules"]["rule_content"]}
+
+Candidate's resume:
+{session_data["resume"]}
+'''
     if problems:
-        prompt += f"\nProblems: {format_problems(problems)}"
+        prompt += f"\nCoding problems for this interview:\n{format_problems(problems)}\n"
+
+    prompt += f'''
+Conversation so far:
+{format_chat(session_data["chat_history"])}
+
+{elapsed_time:.0f} of {INTERVIEW_MINUTES} minutes have passed.
+
+Write only what the interviewer says next:
+- Follow the interview rules. Briefly acknowledge the last answer or give a hint when they call for it.
+- Ask at most ONE question, and do not repeat one already asked.
+- Keep it short and formal, in plain text without a speaker name or markdown.
+'''
 
     def send(event, **payload):
         if socket_id:
@@ -428,15 +451,6 @@ def next_question():
     question = "".join(chunks).strip()
     if not question:
         raise llm.LLMError("The AI provider returned an empty reply. Try another model.", 502)
-
-    if "conclude" in question.lower():
-        conclusion_message = (
-            "Thank you so much for taking the time to talk with us today. "
-            "We really enjoyed learning more about your background and the skills you bring to the role. "
-            "We'll review everything and be in touch soon about the next steps. "
-            "If you have any questions in the meantime, feel free to reach out. Have a great day!"
-        )
-        return jsonify({"message": conclusion_message, "status_code": 408, "session_id": session_id}), 408
 
     session_data["chat_history"].append({"role": "interviewer", "content": question})
     save_session(session_id, session_data)
@@ -458,7 +472,7 @@ def generate_improvements():
     if session_data is None:
         return jsonify({"error": "This interview has expired. Please start a new one."}), 404
 
-    chat_history = session_data["chat_history"]
+    chat_history = format_chat(session_data["chat_history"])
 
     prompt = f'''
     You are an expert interviewer. Based on this chat history, provide detailed and constructive improvement suggestions for the user in bullet points:

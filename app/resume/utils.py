@@ -2,7 +2,35 @@ import PyPDF2 # type: ignore
 from sentence_transformers import SentenceTransformer # type: ignore
 import language_tool_python # type: ignore
 from sklearn.metrics.pairwise import cosine_similarity # type: ignore
+import threading
+from functools import lru_cache
 from app import llm
+
+# The model and the Java grammar checker are slow to start, so each is loaded once
+# and shared. The lock covers loading and use; the AI call happens outside it.
+_scoring_lock = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _embedding_model():
+    # The model is small, and a Mac's GPU cannot be used from gunicorn workers.
+    return SentenceTransformer('paraphrase-MiniLM-L6-v2', device='cpu')
+
+
+@lru_cache(maxsize=1)
+def _grammar_tool():
+    return language_tool_python.LanguageTool('en-US')
+
+
+def warm_up():
+    try:
+        with _scoring_lock:
+            _embedding_model()
+            _grammar_tool()
+    except Exception as e:
+        # Not fatal: the next ATS check tries again.
+        print(f"Could not preload the ATS models: {e}")
+
 
 # Function to extract text from a PDF file
 def extract_text_from_pdf(pdf_file):
@@ -23,9 +51,7 @@ def extract_text_from_pdf(pdf_file):
 
 # Function to check grammatical correctness
 def grammar_check(text):
-    tool = language_tool_python.LanguageTool('en-US')  # Use English language
-
-    matches = tool.check(text)
+    matches = _grammar_tool().check(text)
     errors = len(matches)  # Number of grammar issues
     total_words = len(text.split())
     error_ratio = errors / total_words if total_words > 0 else 0  # Error ratio
@@ -57,8 +83,7 @@ def layout_check(resume_text):
 
 # Function to score the keyword matching between resume and job description
 def keyword_similarity(job_desc,resume_text):
-    # Load pre-trained SBERT model
-    model = SentenceTransformer('paraphrase-MiniLM-L6-v2')
+    model = _embedding_model()
 
     # Encode both the job description and the resume
     job_vec = model.encode([job_desc])
@@ -157,11 +182,12 @@ the resume and ensure it aligns well with the job description. Always base your 
 
 # Function to evaluate resumes based on extracted text    
 def evaluate_resume(resume_text, job_description, config):
-    # Calculate cosine similarity
-    keyword_score = keyword_similarity(job_description,resume_text)
+    with _scoring_lock:
+        # Calculate cosine similarity
+        keyword_score = keyword_similarity(job_description,resume_text)
 
-    # Grammar score
-    grammar_score_percentage = grammar_check(resume_text)
+        # Grammar score
+        grammar_score_percentage = grammar_check(resume_text)
 
     # Layout score
     layout_score = layout_check(resume_text)

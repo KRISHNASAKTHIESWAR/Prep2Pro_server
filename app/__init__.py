@@ -30,7 +30,7 @@ def create_app():
     socketio.init_app(
         app,
         cors_allowed_origins=origins,
-        async_mode='eventlet',
+        async_mode='threading',
         ping_timeout=60,
         ping_interval=25,
     )
